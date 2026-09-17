@@ -13,6 +13,7 @@ using AngleSharp.Parser.Html;
 using MetadataLocal.Models;
 using AngleSharp.Dom.Html;
 using Playnite.SDK.Data;
+using Playnite.SDK.Models;
 using MetadataLocal.UbisoftLibrary;
 using CommonPluginsStores.Steam;
 using CommonPluginsStores.Steam.Models;
@@ -41,25 +42,83 @@ namespace MetadataLocal
 
         private string ForceStoreName { get; set; } = string.Empty;
 
+        /// <summary>Guards the single metadata resolution performed per provider instance.</summary>
+        private readonly object metadataLock = new object();
+        private bool metadataLoaded;
+
+        private string description = string.Empty;
+        private EpicGameMetadata epicMetadata;
+
+        /// <summary>Matches an Epic catalog sandbox namespace (32 hexadecimal characters).</summary>
+        private static readonly Regex EpicNamespacePattern = new Regex("^[0-9a-fA-F]{32}$");
 
         private List<MetadataField> availableFields;
+
+        /// <summary>
+        /// Fields this request can actually provide. Resolving them up-front means the store is
+        /// queried once, no matter how many fields Playnite asks for.
+        /// </summary>
         public override List<MetadataField> AvailableFields
         {
             get
             {
-                if (availableFields == null)
-                {
-                    availableFields = GetAvailableFields();
-                }
-
-                return availableFields;
+                EnsureMetadataLoaded();
+                return new List<MetadataField>(availableFields);
             }
         }
 
         private List<MetadataField> GetAvailableFields()
         {
             List<MetadataField> fields = new List<MetadataField> { MetadataField.Name };
-            fields.Add(MetadataField.Description);
+
+            if (!description.IsNullOrEmpty())
+            {
+                fields.Add(MetadataField.Description);
+            }
+
+            if (epicMetadata != null)
+            {
+                if (epicMetadata.Genres.HasItems())
+                {
+                    fields.Add(MetadataField.Genres);
+                }
+
+                if (epicMetadata.Features.HasItems())
+                {
+                    fields.Add(MetadataField.Features);
+                }
+
+                if (epicMetadata.Tags.HasItems())
+                {
+                    fields.Add(MetadataField.Tags);
+                }
+
+                if (epicMetadata.Developers.HasItems())
+                {
+                    fields.Add(MetadataField.Developers);
+                }
+
+                if (epicMetadata.Publishers.HasItems())
+                {
+                    fields.Add(MetadataField.Publishers);
+                }
+
+                if (epicMetadata.ReleaseDate.HasValue)
+                {
+                    fields.Add(MetadataField.ReleaseDate);
+                }
+
+                if (!epicMetadata.CoverImageUrl.IsNullOrEmpty())
+                {
+                    fields.Add(MetadataField.CoverImage);
+                }
+
+                if (!epicMetadata.BackgroundImageUrl.IsNullOrEmpty())
+                {
+                    fields.Add(MetadataField.BackgroundImage);
+                }
+            }
+
             return fields;
         }
 
@@ -71,149 +130,299 @@ namespace MetadataLocal
             Settings = settings;
         }
 
-        // Override additional methods based on supported metadata fields.
-        public override string GetDescription(GetMetadataFieldArgs args)
+        /// <summary>
+        /// Resolves the request a single time per provider instance. Every override and
+        /// <see cref="AvailableFields"/> reads this cached result, so the store-selection dialog
+        /// and the store lookups run once per metadata request instead of once per field.
+        /// </summary>
+        private void EnsureMetadataLoaded()
         {
-            string data = string.Empty;
-            string description = string.Empty;
-
-            try
+            if (metadataLoaded)
             {
-                if (AvailableFields.Contains(MetadataField.Description))
+                return;
+            }
+
+            lock (metadataLock)
+            {
+                if (metadataLoaded)
                 {
-                    // Get Playnite language
-                    PlayniteLanguage = Plugin.PlayniteApi.ApplicationSettings.Language;
-
-                    string gameId = string.Empty;
-                    string gameName = string.Empty;
-                    string storeName = ForceStoreName;
-                    string storeUrl = string.Empty;
-
-                    try
-                    {
-                        gameId = Options.GameData.GameId;
-                        gameName = Options.GameData.Name;
-
-                        if (storeName.IsNullOrEmpty())
-                        {
-                            // Normalize Playnite source (PluginId + special cases e.g. "Xbox Game Pass" → "Xbox")
-                            storeName = GetSourceName(Options.GameData);
-
-                            if (Options.GameData.SourceId == default
-                                && (storeName.IsNullOrEmpty()
-                                    || storeName.Equals("Playnite", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                Logger.Warn("No source name");
-                            }
-                        }
-
-
-                        // Selectable Store metadata
-                        if (!Options.IsBackgroundDownload && Settings.EnableSelectStore)
-                        {
-                            MetadataLocalStoreSelection viewExtension = null;
-                            Application.Current.Dispatcher.Invoke(new Action(() =>
-                            {
-                                WindowOptions windowOptions = MetadataLocalStoreSelection.CreateWindowOptions();
-                                viewExtension = new MetadataLocalStoreSelection(storeName, gameName, Plugin.GetPluginUserDataPath());
-                                Window windowExtension = PlayniteUiHelper.CreateExtensionWindow(ResourceProvider.GetString("LOCMetadataLocalStoreSelection"), viewExtension, windowOptions);
-                                _ = windowExtension.ShowDialog();
-                            }));
-
-                            if (!viewExtension.StoreResult.StoreName.IsNullOrEmpty())
-                            {
-                                gameId = viewExtension.StoreResult.StoreId;
-                                gameName = viewExtension.StoreResult.Name;
-                                storeName = viewExtension.StoreResult.StoreName;
-                                storeUrl = viewExtension.StoreResult.StoreUrl;
-                            }
-                            else
-                            {
-                                gameId = string.Empty;
-                                gameName = string.Empty;
-                                storeName = string.Empty;
-                                storeUrl = string.Empty;
-                            }
-                        }
-
-
-                        MetadataLocalStoreKind storeKind = MetadataLocalStoreResolver.Resolve(storeName);
-                        Common.LogDebug(true, $"GetDescription store: '{storeName}' → {storeKind}");
-
-                        switch (storeKind)
-                        {
-                            case MetadataLocalStoreKind.Steam:
-                                uint appId = 0;
-                                if (!ForceStoreName.IsNullOrEmpty())
-                                {
-                                    SteamApi steamApi = new SteamApi("MetadataLocal", PlayniteTools.ExternalPlugin.MetadataLocal);
-                                    appId = steamApi.GetAppId(Options.GameData);
-                                }
-                                else
-                                {
-                                    _ = uint.TryParse(gameId, out appId);
-                                }
-
-                                if (appId != 0)
-                                {
-                                    description = GetSteamData(appId, PlayniteLanguage);
-                                }
-                                break;
-
-                            case MetadataLocalStoreKind.Gog:
-                                description = GetGogData(gameId, PlayniteLanguage);
-                                break;
-
-                            case MetadataLocalStoreKind.Ea:
-                                description = GetEaData(gameId, PlayniteLanguage);
-                                break;
-
-                            case MetadataLocalStoreKind.Epic:
-                                description = GetEpicData(gameName);
-                                break;
-
-                            case MetadataLocalStoreKind.Xbox:
-                                description = GetXboxData(storeUrl);
-                                break;
-
-                            case MetadataLocalStoreKind.Ubisoft:
-                                description = GetUbisoftData(gameName, PlayniteLanguage, gameId);
-                                break;
-
-                            case MetadataLocalStoreKind.Unknown:
-                            default:
-                                if (ForceStoreName.IsNullOrEmpty() && !(!Options.IsBackgroundDownload && Settings.EnableSelectStore))
-                                {
-                                    Common.LogDebug(true, "Used many stores");
-                                    foreach (Store store in Settings.Stores)
-                                    {
-                                        ForceStoreName = store.Name;
-                                        description = GetDescription(args);
-
-                                        if (!description.IsNullOrEmpty())
-                                        {
-                                            Common.LogDebug(true, $"Find with {ForceStoreName} for {gameName}");
-                                            return description;
-                                        }
-                                    }
-                                }
-                                break;
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Common.LogError(ex, false, $"Error with {gameName} - {gameId} - {storeName}");
-                    }
+                    return;
                 }
 
-                return description.IsNullOrEmpty() && ForceStoreName.IsNullOrEmpty() ? base.GetDescription(args) : description;
+                try
+                {
+                    LoadMetadata();
+                }
+                catch (Exception ex)
+                {
+                    Common.LogError(ex, false);
+                }
+                finally
+                {
+                    metadataLoaded = true;
+                    availableFields = availableFields ?? GetAvailableFields();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Resolves the target store for this request and loads the metadata it can provide.
+        /// </summary>
+        private void LoadMetadata()
+        {
+            // Get Playnite language
+            PlayniteLanguage = PlayniteLanguage.IsNullOrEmpty()
+                ? Plugin.PlayniteApi.ApplicationSettings.Language
+                : PlayniteLanguage;
+
+            string gameId = Options.GameData.GameId;
+            string gameName = Options.GameData.Name;
+            string storeName = ForceStoreName;
+            string storeUrl = string.Empty;
+
+            if (storeName.IsNullOrEmpty())
+            {
+                // Normalize Playnite source (PluginId + special cases e.g. "Xbox Game Pass" → "Xbox")
+                storeName = GetSourceName(Options.GameData);
+
+                if (Options.GameData.SourceId == default
+                    && (storeName.IsNullOrEmpty()
+                        || storeName.Equals("Playnite", StringComparison.OrdinalIgnoreCase)))
+                {
+                    Logger.Warn("No source name");
+                }
+            }
+
+
+            // Selectable Store metadata
+            if (!Options.IsBackgroundDownload && Settings.EnableSelectStore)
+            {
+                MetadataLocalStoreSelection viewExtension = null;
+                Application.Current.Dispatcher.Invoke(new Action(() =>
+                {
+                    WindowOptions windowOptions = MetadataLocalStoreSelection.CreateWindowOptions();
+                    viewExtension = new MetadataLocalStoreSelection(storeName, gameName, Plugin.GetPluginUserDataPath());
+                    Window windowExtension = PlayniteUiHelper.CreateExtensionWindow(ResourceProvider.GetString("LOCMetadataLocalStoreSelection"), viewExtension, windowOptions);
+                    _ = windowExtension.ShowDialog();
+                }));
+
+                if (!viewExtension.StoreResult.StoreName.IsNullOrEmpty())
+                {
+                    gameId = viewExtension.StoreResult.StoreId;
+                    gameName = viewExtension.StoreResult.Name;
+                    storeName = viewExtension.StoreResult.StoreName;
+                    storeUrl = viewExtension.StoreResult.StoreUrl;
+                }
+                else
+                {
+                    gameId = string.Empty;
+                    gameName = string.Empty;
+                    storeName = string.Empty;
+                    storeUrl = string.Empty;
+                }
+            }
+
+
+            MetadataLocalStoreKind storeKind = MetadataLocalStoreResolver.Resolve(storeName);
+            Common.LogDebug(true, $"LoadMetadata store: '{storeName}' → {storeKind}");
+
+            if (storeKind == MetadataLocalStoreKind.Epic)
+            {
+                // Epic is the only backend exposing tags, media and companies through one call.
+                epicMetadata = GetEpicMetadata(gameName, gameId);
+                description = epicMetadata?.DescriptionHtml ?? string.Empty;
+            }
+            else
+            {
+                description = GetDescriptionFromStore(storeKind, gameId, gameName, storeUrl, false);
+            }
+
+
+            // No usable source: try each store configured in the settings until one answers.
+            if (description.IsNullOrEmpty()
+                && storeKind == MetadataLocalStoreKind.Unknown
+                && ForceStoreName.IsNullOrEmpty()
+                && !(!Options.IsBackgroundDownload && Settings.EnableSelectStore))
+            {
+                Common.LogDebug(true, "Used many stores");
+                foreach (Store store in Settings.Stores)
+                {
+                    MetadataLocalStoreKind candidateKind = MetadataLocalStoreResolver.Resolve(store.Name);
+                    string candidate;
+
+                    if (candidateKind == MetadataLocalStoreKind.Epic)
+                    {
+                        epicMetadata = GetEpicMetadata(gameName, gameId);
+                        candidate = epicMetadata?.DescriptionHtml ?? string.Empty;
+                    }
+                    else
+                    {
+                        candidate = GetDescriptionFromStore(candidateKind, gameId, gameName, storeUrl, true);
+                    }
+
+                    if (!candidate.IsNullOrEmpty())
+                    {
+                        ForceStoreName = store.Name;
+                        description = candidate;
+                        Common.LogDebug(true, $"Find with {ForceStoreName} for {gameName}");
+                        break;
+                    }
+                }
+            }
+
+            // Advertised fields depend on what was actually resolved.
+            availableFields = GetAvailableFields();
+        }
+
+        /// <summary>
+        /// Returns the localized description published by a single store.
+        /// </summary>
+        /// <param name="storeKind">Resolved store backend.</param>
+        /// <param name="gameId">Store identifier carried by the Playnite game or the selection dialog.</param>
+        /// <param name="gameName">Game name used by the name-based lookups.</param>
+        /// <param name="storeUrl">Store URL (used by Xbox).</param>
+        /// <param name="fromFallbackLoop">
+        /// True when the store comes from the settings fallback list, where the Steam AppId has to
+        /// be resolved from the game instead of the Playnite GameId.
+        /// </param>
+        private string GetDescriptionFromStore(MetadataLocalStoreKind storeKind, string gameId, string gameName, string storeUrl, bool fromFallbackLoop)
+        {
+            try
+            {
+                switch (storeKind)
+                {
+                    case MetadataLocalStoreKind.Steam:
+                        uint appId = 0;
+                        if (fromFallbackLoop)
+                        {
+                            SteamApi steamApi = new SteamApi("MetadataLocal", PlayniteTools.ExternalPlugin.MetadataLocal);
+                            appId = steamApi.GetAppId(Options.GameData);
+                        }
+                        else
+                        {
+                            _ = uint.TryParse(gameId, out appId);
+                        }
+
+                        return appId != 0 ? GetSteamData(appId, PlayniteLanguage) : string.Empty;
+
+                    case MetadataLocalStoreKind.Gog:
+                        return GetGogData(gameId, PlayniteLanguage);
+
+                    case MetadataLocalStoreKind.Ea:
+                        return GetEaData(gameId, PlayniteLanguage);
+
+                    case MetadataLocalStoreKind.Xbox:
+                        return GetXboxData(storeUrl);
+
+                    case MetadataLocalStoreKind.Ubisoft:
+                        return GetUbisoftData(gameName, PlayniteLanguage, gameId);
+
+                    case MetadataLocalStoreKind.Unknown:
+                    default:
+                        return string.Empty;
+                }
             }
             catch (Exception ex)
             {
-                Common.LogError(ex, false);
-                return base.GetDescription(args);
+                Common.LogError(ex, false, $"Error with {gameName} - {gameId} - {storeKind}");
+                return string.Empty;
             }
         }
+
+        // Override additional methods based on supported metadata fields.
+        public override string GetDescription(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return description.IsNullOrEmpty() ? base.GetDescription(args) : description;
+        }
+
+        #region Metadata fields
+
+        /// <summary>True when the resolved request can actually supply <paramref name="field"/>.</summary>
+        private bool HasField(MetadataField field)
+        {
+            return availableFields != null && availableFields.Contains(field);
+        }
+
+        public override IEnumerable<MetadataProperty> GetGenres(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return ToMetadataProperties(epicMetadata?.Genres, MetadataField.Genres, () => base.GetGenres(args));
+        }
+
+        public override IEnumerable<MetadataProperty> GetTags(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return ToMetadataProperties(epicMetadata?.Tags, MetadataField.Tags, () => base.GetTags(args));
+        }
+
+        public override IEnumerable<MetadataProperty> GetFeatures(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return ToMetadataProperties(epicMetadata?.Features, MetadataField.Features, () => base.GetFeatures(args));
+        }
+
+        public override IEnumerable<MetadataProperty> GetDevelopers(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return ToMetadataProperties(epicMetadata?.Developers, MetadataField.Developers, () => base.GetDevelopers(args));
+        }
+
+        public override IEnumerable<MetadataProperty> GetPublishers(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return ToMetadataProperties(epicMetadata?.Publishers, MetadataField.Publishers, () => base.GetPublishers(args));
+        }
+
+        public override ReleaseDate? GetReleaseDate(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+
+            if (!HasField(MetadataField.ReleaseDate) || !(epicMetadata?.ReleaseDate).HasValue)
+            {
+                return base.GetReleaseDate(args);
+            }
+
+            return new ReleaseDate(epicMetadata.ReleaseDate.Value);
+        }
+
+        public override MetadataFile GetCoverImage(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return CreateImageFile(MetadataField.CoverImage, epicMetadata?.CoverImageUrl, base.GetCoverImage(args));
+        }
+
+        public override MetadataFile GetBackgroundImage(GetMetadataFieldArgs args)
+        {
+            EnsureMetadataLoaded();
+            return CreateImageFile(MetadataField.BackgroundImage, epicMetadata?.BackgroundImageUrl, base.GetBackgroundImage(args));
+        }
+
+        // GetIcon is intentionally not overridden: Epic publishes no square icon art, so the
+        // portrait cover would be squashed to fit. The icon field is left to other providers.
+
+        /// <summary>
+        /// Maps store names to Playnite properties, reusing existing library entries by name.
+        /// </summary>
+        private IEnumerable<MetadataProperty> ToMetadataProperties(List<string> values, MetadataField field, Func<IEnumerable<MetadataProperty>> fallback)
+        {
+            if (!HasField(field) || !values.HasItems())
+            {
+                return fallback();
+            }
+
+            return values.Select(x => (MetadataProperty)new MetadataNameProperty(x)).ToList();
+        }
+
+        /// <summary>
+        /// Wraps a store image URL as a Playnite metadata file; Playnite downloads it itself.
+        /// </summary>
+        private MetadataFile CreateImageFile(MetadataField field, string url, MetadataFile fallback)
+        {
+            return HasField(field) && !url.IsNullOrEmpty() ? new MetadataFile(url) : fallback;
+        }
+
+        #endregion
 
 
         #region Search one to one
@@ -276,7 +485,18 @@ namespace MetadataLocal
             }
         }
 
-        public static string GetEpicData(string gameName)
+        /// <summary>
+        /// Resolves full Epic Games Store metadata (long description, tags, companies, release date
+        /// and media) for a game.
+        /// </summary>
+        /// <param name="gameName">Game name used for the store lookup.</param>
+        /// <param name="namespaceHint">
+        /// Catalog namespace, when the request already carries one (for example a store-selection
+        /// result). Epic library GameIds hold the AppName instead, so anything that is not a
+        /// namespace falls back to a name search.
+        /// </param>
+        /// <returns>Resolved metadata, or null when the game cannot be matched on the store.</returns>
+        public static EpicGameMetadata GetEpicMetadata(string gameName, string namespaceHint = null)
         {
             try
             {
@@ -286,71 +506,64 @@ namespace MetadataLocal
                 string storeLang = CodeLang.GetEpicLang(playniteLanguage);
                 string storeCountry = CodeLang.GetCountryFromLast(playniteLanguage);
                 Common.LogDebug(true,
-                    $"GetEpicData({gameName}): playniteLang='{playniteLanguage}', storeLang='{storeLang}', country='{storeCountry}'");
+                    $"GetEpicMetadata({gameName}): playniteLang='{playniteLanguage}', storeLang='{storeLang}', country='{storeCountry}', namespaceHint='{namespaceHint}'");
 
-                EpicApi epicApi = new EpicApi("MetadataLocal", ExternalPlugin.MetadataLocal);
-                epicApi.SetLanguage(playniteLanguage);
-
-                SearchStoreResponse response = epicApi.QuerySearchStore(gameName).GetAwaiter().GetResult();
-                List<SearchStoreResponse.Element> elements = response?.Data?.Catalog?.SearchStore?.Elements;
-                if (!elements.HasItems())
+                string namespaceId = ResolveEpicNamespace(namespaceHint, gameName, playniteLanguage);
+                if (namespaceId.IsNullOrEmpty())
                 {
-                    Common.LogDebug(true,
-                        $"GetEpicData({gameName}): no SearchStore elements, playniteLang='{playniteLanguage}', storeLang='{storeLang}'");
-                    return string.Empty;
+                    Common.LogDebug(true, $"GetEpicMetadata({gameName}): no namespace resolved");
+                    return null;
                 }
 
-                bool exactTitleMatch = true;
-                SearchStoreResponse.Element catalog = elements.FirstOrDefault(a => a.Title.Equals(gameName, StringComparison.InvariantCultureIgnoreCase));
-                if (catalog == null)
-                {
-                    exactTitleMatch = false;
-                    catalog = elements[0];
-                }
-
-                string description = string.Empty;
-                string descriptionSource = "none";
-                if (!catalog.Namespace.IsNullOrEmpty())
-                {
-                    GameInfos gameInfos = epicApi.GetGameInfosAnonymous(catalog.Namespace);
-                    description = gameInfos?.Description;
-                    if (!description.IsNullOrEmpty())
-                    {
-                        descriptionSource = "GetGameInfosAnonymous";
-                    }
-                }
-
-                if (description.IsNullOrEmpty())
-                {
-                    description = catalog.Description?.Trim() ?? string.Empty;
-                    if (!description.IsNullOrEmpty())
-                    {
-                        descriptionSource = "SearchStore.Element";
-                    }
-                }
-
-                Common.LogDebug(true,
-                    $"GetEpicData({gameName}): playniteLang='{playniteLanguage}', storeLang='{storeLang}', elements={elements.Count}, " +
-                    $"selected='{catalog.Title}', exactTitleMatch={exactTitleMatch}, namespace='{catalog.Namespace}', " +
-                    $"descriptionSource={descriptionSource}, descriptionLength={description?.Length ?? 0}");
-
-                if (!description.IsNullOrEmpty())
-                {
-                    description = description.Replace("\n", "\n<br>");
-                    description = Markup.MarkdownToHtml(description);
-                    description = Regex.Replace(
-                        description,
-                        "!\\[[a-zA-Z0-9- -_]*\\][\\s]*\\(((ftp|http|https):\\/\\/(\\w+:{0,1}\\w*@)?(\\S+)(:[0-9]+)?(\\/|\\/([\\w#!:.?+=&%@!\\-\\/]))?)\\)",
-                        "<img src=\"$1\"/>");
-                }
-
-                return description;
+                return EpicMetadataClient.GetGame(namespaceId, playniteLanguage);
             }
             catch (Exception ex)
             {
-                Common.LogError(ex, false);
-                return string.Empty;
+                Common.LogError(ex, false, $"GetEpicMetadata failed for '{gameName}'");
+                return null;
             }
+        }
+
+        /// <summary>
+        /// Returns the Epic catalog namespace for a request: the hint when it already is a
+        /// namespace, otherwise the best title match from a store search.
+        /// </summary>
+        private static string ResolveEpicNamespace(string namespaceHint, string gameName, string playniteLanguage)
+        {
+            if (!namespaceHint.IsNullOrEmpty() && EpicNamespacePattern.IsMatch(namespaceHint.Trim()))
+            {
+                Common.LogDebug(true, $"ResolveEpicNamespace: using namespace hint '{namespaceHint}'");
+                return namespaceHint.Trim();
+            }
+
+            if (gameName.IsNullOrEmpty())
+            {
+                return null;
+            }
+
+            EpicApi epicApi = new EpicApi("MetadataLocal", ExternalPlugin.MetadataLocal);
+            epicApi.SetLanguage(playniteLanguage);
+
+            SearchStoreResponse response = epicApi.QuerySearchStore(gameName).GetAwaiter().GetResult();
+            List<SearchStoreResponse.Element> elements = response?.Data?.Catalog?.SearchStore?.Elements;
+            if (!elements.HasItems())
+            {
+                Common.LogDebug(true, $"ResolveEpicNamespace({gameName}): no SearchStore elements");
+                return null;
+            }
+
+            SearchStoreResponse.Element catalog = elements.FirstOrDefault(a => a.Title.Equals(gameName, StringComparison.InvariantCultureIgnoreCase));
+            bool exactTitleMatch = catalog != null;
+            if (catalog == null)
+            {
+                catalog = elements[0];
+            }
+
+            Common.LogDebug(true,
+                $"ResolveEpicNamespace({gameName}): elements={elements.Count}, selected='{catalog.Title}', " +
+                $"exactTitleMatch={exactTitleMatch}, namespace='{catalog.Namespace}'");
+
+            return catalog.Namespace;
         }
 
         // Override Xbox function GetTitleInfo in WebApiClient on XboxLibrary.
