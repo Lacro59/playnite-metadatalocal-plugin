@@ -21,7 +21,15 @@ namespace MetadataLocal
         // Include addition fields if supported by the metadata source
         public override List<MetadataField> SupportedFields { get; } = new List<MetadataField>
         {
-            MetadataField.Description
+            MetadataField.Description,
+            MetadataField.Genres,
+            MetadataField.Features,
+            MetadataField.Tags,
+            MetadataField.Developers,
+            MetadataField.Publishers,
+            MetadataField.ReleaseDate,
+            MetadataField.CoverImage,
+            MetadataField.BackgroundImage
         };
 
         // Change to something more appropriate

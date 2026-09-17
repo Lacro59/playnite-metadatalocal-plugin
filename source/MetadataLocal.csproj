@@ -97,6 +97,8 @@
     <Compile Include="Models\Store.cs" />
     <Compile Include="Models\StoreSelectionOption.cs" />
     <Compile Include="Models\MetadataLocalStoreResolver.cs" />
+    <Compile Include="Models\EpicCatalogModels.cs" />
+    <Compile Include="Models\EpicMetadataClient.cs" />
     <Compile Include="ViewModels\MetadataLocalStoreSelectionViewModel.cs" />
     <Compile Include="playnite-plugincommon\CommonPluginsControls\Controls\TextBlockTrimmed.xaml.cs">
       <DependentUpon>TextBlockTrimmed.xaml</DependentUpon>
